@@ -1,5 +1,49 @@
 # Project 5: Mixtape Bug Hunt — Submission
 
+## AI Usage
+
+I used an AI coding assistant (Claude Code) throughout this project. Being specific about
+how, because the collaboration mattered more in some phases than others.
+
+**Codebase navigation (heavy, reliable).** In the orientation phase I had the assistant
+summarize each `services/` file ("what is this module responsible for, what does each
+function do?") and trace the route→service call chains (e.g. "how does rating a song reach a
+notification?"). This was genuinely useful and low-risk: the answers were checkable against
+the code, and I confirmed each trace by reading the functions myself before writing the
+codebase map. AI is good at "explain this code I've already found."
+
+**Reproduction (the part that actually caught the bugs).** The decisive tool wasn't AI
+explanation — it was *running the code*. I used the assistant to write small reproduction
+harnesses (Flask test-client scripts and direct service calls with controlled `datetime`
+inputs), then ran them against the seeded DB. The harness output, not the AI's prose, is
+what confirmed each bug. For Issue #1 this meant injecting a fixed "now" so the Sunday
+condition was deterministic instead of depending on the real date.
+
+**Where the AI (and a plausible reading) would have been wrong — Issue #3.** This is the
+clearest example of why "verify by running it" matters. The issue says search shows
+duplicates, and reading `search_songs()` the `outerjoin(song_tags)` *looks* exactly like a
+duplicate-producing bug — a confident-sounding explanation is easy to generate. But when I
+actually hit `GET /songs/search`, there were **zero** duplicates. Only by running the query
+two ways (entity-select vs column-select) did the real picture emerge: SQLAlchemy's legacy
+`Query.all()` de-duplicates ORM entities, so the fan-out is masked on the entity path. Had I
+trusted the plausible explanation and "fixed" a visible duplicate, I'd have been fixing a
+symptom that doesn't occur through the API. I used AI to *confirm* the legacy-`Query` vs
+2.0-`select()` dedup behavior once I suspected it, but the suspicion came from running the
+probe, not from the AI.
+
+**Targeted fact-checks.** I used AI for small, verifiable questions once I'd already
+narrowed a bug: e.g. confirming `datetime.weekday()` returns 6 for Sunday (vs
+`isoweekday()` = 7) for Issue #1, and whether reusing an already-fetched ORM object after a
+commit is safe for Issue #4. I treated these as things to verify, not to take on faith.
+
+**What I did not lean on AI for.** Diagnosing a bug from a description alone before reading
+the relevant code — that approach produces plausible-but-wrong leads (Issue #3 is the proof).
+The workflow that worked was: read the code → form a hypothesis → run a script to confirm →
+then fix. AI accelerated the reading and the script-writing; the confirmation was always
+execution.
+
+---
+
 ## Milestone 1: Codebase Map
 
 Mixtape is a Flask + SQLAlchemy REST API for a social music app. Users share songs,
