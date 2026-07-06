@@ -308,6 +308,59 @@ for Issues #1 and #5, giving me a ready-made verification harness.
 - **AI usage:** None needed — the slice was self-evident once I read the return line. I
   verified by rerunning the tests myself.
 
+### RCA — Issue #4: Notified when a friend adds my song to a playlist, but not when they rate it
+
+- **How I reproduced it:** As user `darius`, issued
+  `POST /songs/<song_id>/rate` with `{"user_id": darius, "score": 5}` on a song shared by
+  `simone`, then counted simone's `Notification` rows. The request returned **HTTP 201**
+  and the `Rating` was saved, but simone's notification count stayed at **0** — no
+  notification of any type was created. By contrast, adding the same song to a playlist
+  (`POST /playlists/<id>/songs`) did create a `song_added_to_playlist` notification, which
+  matched the issue title exactly (playlist-add works, rating doesn't).
+- **How I found the root cause:** The issue itself pointed at the contrast between two
+  actions, so I read both handlers in the same file. Trace for the working path:
+  `POST /playlists/<id>/songs` → `routes/playlists.py::add_song()` →
+  `notification_service.add_to_playlist()`, which ends with a `create_notification(...)`
+  addressed to `song.shared_by`. Trace for the broken path:
+  `POST /songs/<id>/rate` → `routes/songs.py::rate()` →
+  `notification_service.rate_song()`. Reading `rate_song()` end to end, it validates the
+  score, upserts the `Rating`, commits, and returns — with **no `create_notification` call
+  anywhere**. Putting the two functions side by side made it certain: the notification step
+  present in `add_to_playlist` is simply absent from `rate_song`.
+- **The root cause:** `rate_song()` had no notification logic at all. It is not a wrong
+  comparison or a boundary error — it is a missing side-effect. The design (confirmed by
+  `add_to_playlist` and by the `notification_type` docstring listing `'song_rated'`) is that
+  interacting with a song someone shared should notify that sharer. `rate_song` implemented
+  the rating persistence but never performed that notification, so sharers were never told
+  their songs had been rated.
+- **My fix and side-effect check:** After the rating commit in `rate_song()`
+  ([notification_service.py:108](services/notification_service.py#L108)), added the same
+  notify-the-sharer pattern used by `add_to_playlist`: if `song.shared_by != user_id`
+  (don't notify yourself for rating your own song), call `create_notification(...)` with
+  type `song_rated` and a body naming the rater, song, and score. I reused the existing
+  `rater`/`song` objects already loaded above, so no extra queries. Side-effect checks
+  (scripted against the real routes on a freshly seeded DB): (1) friend rating → exactly one
+  `song_rated` notification with a correct body; (2) **self-rating creates no notification**
+  (guard works); (3) re-rating an already-rated song still returns 201 and updates the
+  score (the upsert branch is untouched); (4) the existing `song_added_to_playlist`
+  notification path still fires. Full suite: **13 passed** (up from 10 pre-fix — the two
+  previously-failing playlist tests and the streak test now pass, and nothing regressed).
+- **AI usage:** I used AI to sanity-check that reusing the already-fetched `rater` and
+  `song` objects (rather than re-querying) was safe given the session was still open after
+  the commit. Locating the missing call was done by reading the two handlers side by side
+  myself.
+
+### Final verification
+
+- `pytest tests/` → **13 passed** (baseline was 10 passed / 3 failed).
+- Manual reproduction of all three original symptoms no longer occurs: streaks extend
+  across Saturday→Sunday, playlists return all 7 songs, and rating a friend's song produces
+  a `song_rated` notification.
+- Each fix is an isolated commit on `bugfix/mixtape`:
+  - `fix: remove Sunday special-case that reset listening streaks` (Issue #1)
+  - `fix: return all playlist songs instead of dropping the last one` (Issue #5)
+  - `fix: notify song sharer when their song is rated` (Issue #4)
+
 ---
 
 ## Setup / run notes (verified on Windows)
