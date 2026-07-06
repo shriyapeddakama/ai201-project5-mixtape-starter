@@ -279,6 +279,35 @@ for Issues #1 and #5, giving me a ready-made verification harness.
   which verified the clause was in fact singling out Sunday. Diagnosis and the control-run
   verification were done by reading/running the code myself.
 
+### RCA — Issue #5: Last song in a playlist never shows up
+
+- **How I reproduced it:** Called `GET /playlists/<id>/songs` for each of the three seeded
+  playlists and compared the returned count to the number of `playlist_entries` rows. Every
+  playlist had **7** entries but the endpoint returned **6** songs, and the missing one was
+  always the entry with the highest `position`. `tests/test_playlists.py` failed identically
+  (`test_playlist_returns_all_songs` expected 5 songs, got 4;
+  `test_playlist_returns_songs_in_order` expected Track 5 present).
+- **How I found the root cause:** Traced `GET /playlists/<id>/songs` →
+  `routes/playlists.py::get_songs()` → `playlist_service.get_playlist_songs()`. The SQL in
+  that function is correct — it joins `playlist_entries`, filters by playlist, and orders by
+  `position` ascending. The `return` statement was the giveaway: `songs[:-1]`. The moment I
+  saw the slice I knew it was the cause, because "always missing the last item, in an
+  otherwise correctly ordered list" is the exact symptom of dropping the final element.
+- **The root cause:** [playlist_service.py:66](services/playlist_service.py#L66) returned
+  `[song.to_dict() for song in songs[:-1]]`. The list comprehension iterates `songs[:-1]`,
+  which is every element **except the last**. Because `songs` is ordered ascending by
+  `position`, the last element is the highest-position (most recently added) song — so that
+  song is silently omitted from every non-empty playlist. The query fetched all songs
+  correctly; the slice threw one away.
+- **My fix and side-effect check:** Changed `songs[:-1]` to `songs` so all fetched songs are
+  returned. Side-effect check: ran `test_playlists.py` — all 3 pass, including
+  `test_empty_playlist_returns_empty_list` (an empty playlist still returns `[]`, and note
+  the old `[:-1]` would also have wrongly returned `[]` for a single-song playlist) and
+  `test_playlist_returns_songs_in_order` (ordering by `position` is preserved). The ordering
+  and the not-found (`ValueError` → 404) paths are unchanged.
+- **AI usage:** None needed — the slice was self-evident once I read the return line. I
+  verified by rerunning the tests myself.
+
 ---
 
 ## Setup / run notes (verified on Windows)
