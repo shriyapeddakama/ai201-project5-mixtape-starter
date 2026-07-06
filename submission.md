@@ -176,13 +176,15 @@ three to fix. Results:
 |---|-------------|-------|
 | 1 | ✅ yes | Only when "today" is a Sunday and the user listened the day before |
 | 2 | ✅ yes | Viewer must have a friend whose most-recent listen was hours ago (e.g. darius/simone/kenji all see `nova` who listened 2.1h ago) |
-| 3 | ❌ **could not reproduce** | Search never returns duplicates in this environment — SQLAlchemy's legacy `db.session.query(Song).all()` uniquifies ORM entities, so the `outerjoin` to `song_tags` produces no duplicate rows. Set aside per "try a different one." |
+| 3 | ⚠️ not via API, ✅ at SQL level | Search never returns duplicates via the route — SQLAlchemy's legacy `db.session.query(Song).all()` uniquifies ORM entities. The join fan-out is real though (a column-select probe returns 3 rows per 3-tag song), so I reproduced it at the SQL level and fixed the root cause (see RCA). |
 | 4 | ✅ yes | Rating a song creates no notification for the sharer |
 | 5 | ✅ yes | Every 7-song playlist returns only 6 songs |
 
-**Chosen three to fix: #1, #4, #5** (three distinct root-cause archetypes — a boundary
-condition, a missing side-effect, and an off-by-one). Issue #2 also reproduces and is a
-viable alternate.
+**Initially chose #1, #4, #5** (three distinct root-cause archetypes — a boundary
+condition, a missing side-effect, and an off-by-one), then went on to fix **#2 and #3 as
+well, so all five issues are resolved.** Note on #3: it did not reproduce through the API
+(see its RCA), so I reproduced the underlying join fan-out at the SQL level before fixing
+it.
 
 Reproduction was done with a harness that drives the real routes via Flask's test client
 (and, for #1, calls the streak service with a controlled "now" so the Sunday condition is
@@ -350,16 +352,100 @@ for Issues #1 and #5, giving me a ready-made verification harness.
   the commit. Locating the missing call was done by reading the two handlers side by side
   myself.
 
+### RCA — Issue #2: "Friends Listening Now" shows people from yesterday
+
+- **How I reproduced it:** Called `get_friends_listening_now()` (via the real
+  `GET /feed/<id>/listening-now` route) for every seeded user and computed how long ago each
+  listed friend actually listened. The bug is viewer-dependent: for `nova` all three friends
+  genuinely listened <30 min ago (so nothing looked wrong), but for `darius`, `simone`, and
+  `kenji` the feed listed `nova`, who last listened **2.1 hours ago** — clearly not
+  "listening now." That confirmed the endpoint includes people who stopped listening hours
+  ago.
+- **How I found the root cause:** Traced `GET /feed/<id>/listening-now` →
+  `routes/feed.py::listening_now()` → `feed_service.get_friends_listening_now()`. The query
+  itself is reasonable (friends' events since a `cutoff`, ordered desc, deduped to one per
+  friend). The only thing that defines "recent" is `cutoff = now - RECENT_THRESHOLD`, so I
+  looked at `RECENT_THRESHOLD` at the top of the file — `timedelta(hours=24)`. A 24-hour
+  window means "listened at any point in the last day" qualifies as "listening now," which
+  is exactly the reported symptom. The seed file confirmed the intended contract: recent
+  events are seeded "within the past 30 minutes — should appear" and older ones "should NOT
+  appear after fix."
+- **The root cause:** `RECENT_THRESHOLD = timedelta(hours=24)`. "Friends Listening Now" is
+  meant to show who is listening *right now* (a few minutes), but the recency cutoff was set
+  to a full day. Any friend whose most recent listen was within the last 24 hours —
+  including yesterday — passed the `ListeningEvent.listened_at >= cutoff` filter and was
+  shown as currently listening.
+- **My fix and side-effect check:** Changed `RECENT_THRESHOLD` to `timedelta(minutes=30)`
+  ([feed_service.py:13](services/feed_service.py#L13)), matching the seed's documented
+  "past 30 minutes" contract. Boundary check on both sides: an event **25 minutes** old is
+  included, an event **35 minutes** old is excluded. Per-viewer check: `nova` (2.1h) no
+  longer appears in anyone's "listening now," while friends who listened 10–20 min ago still
+  appear. Side-effect check: `get_activity_feed()` intentionally does **not** use
+  `RECENT_THRESHOLD` (it returns the most recent N events regardless of age), and I
+  confirmed it still returns older events after the change — so history/activity is
+  unaffected, only the live feed tightened. All 13 tests still pass.
+- **AI usage:** None for diagnosis — the constant was the single knob controlling recency
+  and reading it was enough. I used the seed file's comments (not AI) to confirm 30 minutes
+  was the intended window.
+
+### RCA — Issue #3: The same song keeps showing up twice in search
+
+- **How I reproduced it:** First attempt via the real route: `GET /songs/search?q=` for
+  every multi-tag song (Crown, Harlem, Lagos, After Hours) returned each song exactly
+  **once, zero duplicates** — the reported bug did **not** surface. Rather than fix blind, I
+  investigated *why* it didn't reproduce, then reproduced the underlying defect at the SQL
+  level: running the service's query but selecting a column (`Song.id`) instead of the
+  entity returned **3 rows** for every 3-tag song. So the duplication is real in the query;
+  it was only being hidden on the way out.
+- **How I found the root cause:** Traced `GET /songs/search` → `routes/songs.py::search()`
+  → `search_service.search_songs()`. The query does
+  `db.session.query(Song).outerjoin(song_tags, ...).filter(title/artist ilike).all()`. A
+  `song_tags` join produces one row per (song, tag) pair, so a song with 3 tags yields 3
+  rows — the classic join-fan-out cause of duplicate search results. The reason it didn't
+  show up in the JSON is that SQLAlchemy's legacy `Query.all()` de-duplicates identical ORM
+  entities by identity map, collapsing the 3 rows back to one `Song` object. I confirmed
+  this by selecting `Song.id` (a column, which is **not** entity-deduplicated) and seeing
+  the 3 duplicate ids. That made me confident the `outerjoin` is the true root cause: it
+  fans out rows, and the only thing preventing user-visible duplicates today is an
+  implementation detail of the ORM that would break the moment this query is paginated,
+  counted at the SQL level, or rewritten in 2.0 `select()` style.
+- **The root cause:** The `.outerjoin(song_tags, Song.id == song_tags.c.song_id)` is both
+  unnecessary and harmful. It is unnecessary because the filter matches only `Song.title`
+  and `Song.artist` (never a tag column) and tags are loaded independently via the
+  `Song.tags` relationship inside `to_dict()`. It is harmful because it multiplies result
+  rows by each song's tag count, which is precisely how "the same song shows up twice (or
+  three times)" happens — inconsistently, because it only affects songs that have multiple
+  tags.
+- **My fix and side-effect check:** Removed the `outerjoin(song_tags, ...)` so the query
+  selects matching songs directly ([search_service.py:25](services/search_service.py#L25)),
+  and dropped the now-unused `Tag`/`song_tags` imports. This eliminates the fan-out at the
+  source rather than relying on ORM entity-dedup to mask it. (An alternative one-liner would
+  be adding `.distinct()`, but that keeps a pointless join and only papers over the
+  duplication; removing the join fixes the actual cause.) Side-effect checks: search still
+  returns every matching song, each **once** (`q="a"` → 13 rows, 0 dupes); tags are still
+  present and complete in each result (e.g. Crown → `['rap','hip-hop','boom bap']`), proving
+  removing the join didn't drop tag data; `tests/test_search.py` and the full suite pass
+  (13/13).
+- **AI usage:** I used AI to confirm the behavioral difference between SQLAlchemy's legacy
+  `Query.all()` (deduplicates ORM entities) and 2.0-style `select()` execution (does not,
+  without `.unique()`), which explained why the bug was latent here. I verified the fan-out
+  itself by running the column-select probe (3 rows) and the fixed query (1 row) myself.
+
 ### Final verification
 
 - `pytest tests/` → **13 passed** (baseline was 10 passed / 3 failed).
-- Manual reproduction of all three original symptoms no longer occurs: streaks extend
-  across Saturday→Sunday, playlists return all 7 songs, and rating a friend's song produces
-  a `song_rated` notification.
+- **All five issues fixed.** Manual reproduction of every original symptom no longer occurs:
+  - #1 — streaks extend across Saturday→Sunday.
+  - #2 — "Friends Listening Now" excludes anyone who last listened >30 min ago.
+  - #3 — search returns each matching song once, tags intact (no join fan-out).
+  - #4 — rating a friend's song produces a `song_rated` notification.
+  - #5 — playlists return all 7 songs, in position order.
 - Each fix is an isolated commit on `bugfix/mixtape`:
   - `fix: remove Sunday special-case that reset listening streaks` (Issue #1)
   - `fix: return all playlist songs instead of dropping the last one` (Issue #5)
   - `fix: notify song sharer when their song is rated` (Issue #4)
+  - `fix: narrow "listening now" window from 24h to 30m` (Issue #2)
+  - `fix: drop song_tags join that duplicated multi-tag search results` (Issue #3)
 
 ---
 
